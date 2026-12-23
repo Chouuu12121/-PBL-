@@ -1,0 +1,17 @@
+﻿# IDE / 编译产物
+.vs/
+Debug/
+Release/
+x64/
+build/
+out/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.exe
+*.log
+
+# 如果作业是网页/Three.js 类项目，再保留下面两行
+node_modules/
+dist/
