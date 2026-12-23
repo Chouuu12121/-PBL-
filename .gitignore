@@ -1,0 +1,16 @@
+# 编译产物
+*.exe
+*.o
+build/
+
+# 与 PNG 重复的大型原始图像和临时截图
+output/*.ppm
+output/screenshot.*
+
+# 编辑器、系统与临时文件
+.vscode/
+.idea/
+.~lock.*
+Thumbs.db
+Desktop.ini
+*.tmp
