@@ -64,8 +64,10 @@ struct ExpLog {
     }
 };
 
-// 保存实验图（右下角叠加说明文字）
-inline void saveExpFrame(FrameBuffer& fb, const char* path, const std::vector<std::string>& lines)
+// 帧缓冲 -> "右下角叠加说明文字 + PPM + 同名 PNG"。
+// --capture 的普通出图与三个实验的前后帧都走这一份实现（原先两处各写了一份）。
+inline void saveFrameWithCaption(FrameBuffer& fb, const char* path,
+                                 const std::vector<std::string>& lines)
 {
     overlayText(fb, lines, 14, fb.height - 26 * (int)lines.size() - 12, 24, 16);
     fb.savePPM(path);
@@ -184,7 +186,7 @@ inline void experiment1(const Scene& sc, const SceneAssets& assets,
     log.line("        切口处 UV 必须按裁剪空间插值（等价于透视校正），否则纹理会拉伸错位。");
     log.line("----------------------------------------------------------------");
 
-    const int W = 900, H = 660;
+    const int W = hall::VIEW_W, H = hall::VIEW_H;
     const float sList[2] = { 0.095f, 0.155f };
     const char* tag[2] = { "A_before", "B_after" };
     for (int i = 0; i < 2; ++i) {
@@ -254,7 +256,7 @@ inline void experiment1(const Scene& sc, const SceneAssets& assets,
                                rec.qWorld.x, rec.qWorld.z, rec.qUV.x, rec.qUV.y,
                                rec.qUVnaive.x, rec.qUVnaive.y));
         }
-        saveExpFrame(fb, sfmt("output/exp1_clip_%s.ppm", tag[i]).c_str(), cap);
+        saveFrameWithCaption(fb, sfmt("output/exp1_clip_%s.ppm", tag[i]).c_str(), cap);
     }
 
     log.line("");
@@ -268,8 +270,7 @@ inline void experiment1(const Scene& sc, const SceneAssets& assets,
 // ===========================================================================
 //  实验二：相机与灯光可见性 —— 固定相机/灯/接收面，只移动挡光块
 // ===========================================================================
-inline void experiment2(const SceneAssets& assets, const SceneParams& params,
-                        const ExpLog* , ExpLog& log)
+inline void experiment2(const SceneAssets& assets, const SceneParams& params, ExpLog& log)
 {
     printf("[EXP2] shadow mapping depth comparison ...\n");
     log.line("");
@@ -324,8 +325,8 @@ inline void experiment2(const SceneAssets& assets, const SceneParams& params,
         Scene sc = buildScene(assets, pp);
 
         RenderOptions opt;
-        opt.width = 900;
-        opt.height = 660;
+        opt.width = hall::VIEW_W;
+        opt.height = hall::VIEW_H;
         RenderResult r = renderScene(sc, cam, pp, opt);
         FrameBuffer fb = r.fb;
 
@@ -343,8 +344,8 @@ inline void experiment2(const SceneAssets& assets, const SceneParams& params,
         const int px = std::max(0, std::min(r.shadowSize - 1, (int)fx));
         const int py = std::max(0, std::min(r.shadowSize - 1, (int)fy));
         smDepthNorm = r.shadowMap.depth[(size_t)py * r.shadowSize + px];
-        // 正交投影 [0.4, 34] 的深度 -> 世界单位
-        const float shadowWorldDepth = 0.4f + smDepthNorm * (34.0f - 0.4f);
+        // 正交投影 [SHADOW_NEAR, SHADOW_FAR] 的深度 -> 世界单位
+        const float shadowWorldDepth = hall::SHADOW_NEAR + smDepthNorm * (hall::SHADOW_FAR - hall::SHADOW_NEAR);
 
         // 参考：挡光块顶面中心在光源视线上的深度（用于核对阴影图内容）
         const Vec4 lcTop = r.lightVP * Vec4(states[i] + Vec3(0.0f, hall::BLOCK_HALF.y, 0.0f), 1.0f);
@@ -361,7 +362,7 @@ inline void experiment2(const SceneAssets& assets, const SceneParams& params,
         const Vec2 uv(P0.x / 3.0f, P0.z / 3.0f);
         const Vec3 texel = assets.floorTex.sample(uv);
         const float camDepth = (P0 - cam.eye).length();
-        const bool lit = (lightAxisDepth <= shadowWorldDepth + 0.05f);
+        const bool lit = (lightAxisDepth <= shadowWorldDepth + hall::SHADOW_TOL);
 
         float sx, sy;
         bool onScreen = projectPoint(r, P0, sx, sy);
@@ -378,7 +379,7 @@ inline void experiment2(const SceneAssets& assets, const SceneParams& params,
         log.line("  ④ 阴影图深度 shadowMap(fx=%.2f, fy=%.2f) = %.4f (归一化) -> %.4f (世界单位)",
                  fx, fy, smDepthNorm, shadowWorldDepth);
         log.line("     邻域(±6纹素)最小深度 = %.4f -> %.4f；挡光块顶面深度 = %.4f（块顶像素 %d,%d）",
-                 nearMin, 0.4f + nearMin * (34.0f - 0.4f), blockTopDepth,
+                 nearMin, hall::SHADOW_NEAR + nearMin * (hall::SHADOW_FAR - hall::SHADOW_NEAR), blockTopDepth,
                  (int)((lcTop.x / lcTop.w * 0.5f + 0.5f) * r.shadowSize),
                  (int)((1.0f - (lcTop.y / lcTop.w * 0.5f + 0.5f)) * r.shadowSize));
         log.line("     判定规则：光源深度 <= 阴影图深度 + 0.05  =>  %s",
@@ -387,7 +388,7 @@ inline void experiment2(const SceneAssets& assets, const SceneParams& params,
 
         if (onScreen) markScreenPoint(fb, sx, sy, lit ? Vec3(0.2f, 1.0f, 0.35f) : Vec3(1.0f, 0.35f, 0.2f));
         const std::string path = sfmt("output/exp2_shadow_%s.ppm", tag[i]);
-        saveExpFrame(fb, path.c_str(),
+        saveFrameWithCaption(fb, path.c_str(),
                      { sfmt("实验二 · %s：挡光块 x = %.2f（%s）", tag[i], states[i].x,
                             lit ? "P 受光" : "P 在阴影中"),
                        sfmt("观察点 P = (%.2f, 0, %.2f)，标记圈颜色：绿色=受光 / 红色=阴影", P0.x, P0.z) });
@@ -436,7 +437,7 @@ inline void experiment3(const SceneAssets& assets, const SceneParams& params, Ex
     cam.eye = hall::STOP_A_EYE;
     cam.target = hall::STOP_A2_TARGET;
 
-    const int W = 480, H = 360;
+    const int W = hall::RT_W, H = hall::RT_H;
     const float aspect = (float)W / (float)H;
     const float horizontalFov = 2.0f * std::atan(std::tan(cam.fovy * 0.5f * CG_PI / 180.0f) * aspect)
                               * 180.0f / CG_PI;
@@ -520,10 +521,10 @@ inline void experiment3(const SceneAssets& assets, const SceneParams& params, Ex
         markScreenPoint(imgA, (float)bestX, (float)bestY, Vec3(0.2f, 1.0f, 0.4f));
     }
 
-    saveExpFrame(imgB, "output/exp3_reflect_before.ppm",
+    saveFrameWithCaption(imgB, "output/exp3_reflect_before.ppm",
                  { "实验三 · 移开前：镜面反射打在茶壶#2 上（黄圈为记录像素）",
                    "CPU 光追，一次镜面反射间接光" });
-    saveExpFrame(imgA, "output/exp3_reflect_after.ppm",
+    saveFrameWithCaption(imgA, "output/exp3_reflect_after.ppm",
                  { "实验三 · 移开后：同一反射射线打到相机后方的兔子#1（绿圈）",
                    "CPU 光追，一次镜面反射间接光" });
 
@@ -551,7 +552,7 @@ inline void runAllExperiments(const Scene& baseScene, const SceneAssets& assets,
              (int)baseScene.batches.size());
 
     experiment1(baseScene, assets, params, route, log);
-    experiment2(assets, params, nullptr, log);
+    experiment2(assets, params, log);
     experiment3(assets, params, log);
 
     log.line("");

@@ -1,18 +1,18 @@
 #pragma once
 // ===========================================================================
-//  scene.h —— 展厅场景装配、程序化纹理、光栅化渲染入口
+//  scene.h —— 展厅场景装配、纹理绑定、光栅化渲染入口
 //  负责人：① 顾光辉（模型摆放 / 变换 / 场景装配）
-//          ③ 陈煜坤（材质表、程序化大理石纹理、地面网格 UV 平铺）
+//          ③ 陈煜坤（材质表、BMP 纹理加载与绑定、地面网格 UV 平铺）
 //          ④ 金毅洋（光源 / 挡光块 / 阴影 pass 的两趟渲染流程）
 //
 //  【模块说明】
-//  输入：SceneAssets（3 件 OBJ + 展台曲面 + 纹理）、SceneParams
+//  输入：SceneAssets（3 件 OBJ + 展台曲面 + 两读入的 BMP 纹理）、SceneParams
 //        （光源位置/强度、挡光块位置、茶壶位置、展台采样密度）
 //  输出：Scene{世界空间三角形数组 + 每三角形材质号 + 材质表}；
 //        renderScene() 产出 RenderResult{颜色帧缓冲、光源深度图、
 //        view/proj/lightVP 矩阵}——供 2D 叠加与 CPU 光追共用
 //  关键函数（删除后应能独立重写）：
-//    makeMarbleTexture() —— 多层正弦叠加生成大理石纹 + 瓷砖缝
+//    loadSceneAssets()   —— 读 3 件 OBJ + 两张 BMP 纹理（texture_bmp.h）
 //    addFloorGrid()      —— 接影面分块网格，UV 按世界坐标平铺
 //    addBox()/addQuad()  —— 程序生成立方体（挡光块）与墙面四边形
 //    buildScene()        —— 按"材质批次"装配全部几何（triMat 与 batch 对齐）
@@ -21,7 +21,7 @@
 //  场景要素（对照任务书）：
 //    3 个 OBJ 展品：斯坦福兔子 #1 / 犹他茶壶 #2 / 犰狳 #3
 //    1 块自由曲面：中央 B 样条穹顶展台（程序生成，不可下载）
-//    1 块带纹理接影面：大理石纹理地面 floor
+//    1 块带纹理接影面：大理石纹理地面 floor（BMP 贴图）
 //    1 个可移动挡光物：挡光块 block
 //    1 盏可调点光源：light（产生阴影图）
 //    1 面镜面墙：mirror（CPU 光追里显示镜面反射）
@@ -29,6 +29,7 @@
 #include "CGPipeline.h"
 #include "bspline.h"
 #include "obj_loader.h"
+#include "texture_bmp.h"
 
 #include <cmath>
 #include <cstdio>
@@ -60,6 +61,19 @@ const Vec3 LIGHT_TARGET(0.50f, 0.60f, 1.00f);     // 光源朝向（阴影 pass 
 const Vec3 BLOCK_POS(2.00f, 0.65f, 4.00f);        // 初始位置（投出阴影）
 const Vec3 BLOCK_POS_MOVED(3.60f, 0.65f, 4.00f);  // 沿 +x 平移后（阴影离开观察点）
 const Vec3 BLOCK_HALF(0.28f, 0.65f, 0.28f);       // 细高挡光柱，阴影清楚且不被自身遮住
+
+// 分辨率（改一处即全局生效：窗口、--capture、三个实验都引用这里）
+const int VIEW_W = 900, VIEW_H = 660;    // 窗口预览与 --capture 主图
+const int SHADOW_SIZE = 640;             // 阴影图（--capture 与窗口默认）
+const int SHADOW_SIZE_FAST = 448;        // 窗口交互用的稍小阴影图
+const int RT_W = 480, RT_H = 360;        // 同机位光追出图分辨率
+
+// 阴影相关的三个偏移/容差（原先分散在着色器与实验代码里）
+const float SHADOW_BIAS  = 0.005f;       // 归一化深度偏移系数：0.005×(1.2-ndl)
+const float NORMAL_BIAS  = 0.08f;        // 沿法线的世界单位偏移
+const float SHADOW_TOL   = 0.05f;        // 实验二独立复核用的判定容差（世界单位）
+const float SHADOW_NEAR  = 0.4f;         // 阴影正交投影 near
+const float SHADOW_FAR   = 34.0f;        // 阴影正交投影 far
 } // namespace hall
 
 // ---------------------------------------------------------------------------
@@ -96,83 +110,21 @@ struct Material {
 };
 
 // ---------------------------------------------------------------------------
-//  资源：三件 OBJ + 展台曲面 + 程序化地面纹理（只加载一次）
+//  资源：三件 OBJ + 展台曲面 + 两张 BMP 纹理（只加载一次）
 // ---------------------------------------------------------------------------
 struct SceneAssets {
     MeshData bunny, teapot, armadillo;
     BSplineSurface platform;
-    Texture2D floorTex;      // 纹理 0：大理石地面
-    Texture2D wallTex;       // 纹理 1：竖砖墙面
+    Texture2D floorTex;      // 纹理 0：大理石地面（textures/floor_marble.bmp）
+    Texture2D wallTex;       // 纹理 1：竖砖墙面（textures/wall_brick.bmp）
     bool ok = false;
 };
 
-// 程序化大理石纹理（不依赖任何图片文件，任务书允许程序生成）
-inline Texture2D makeMarbleTexture(int size)
+// 读纹理失败时的兜底色纹理（1×1 纯色），保证场景仍然能渲染出来
+inline Texture2D makeSolidTexture(const Vec3& c)
 {
-    Texture2D tex(size, size);
-    for (int y = 0; y < size; ++y)
-        for (int x = 0; x < size; ++x) {
-            const float u = (float)x / (float)size;
-            const float v = (float)y / (float)size;
-
-            // 用几层正弦叠加近似大理石纹脉
-            float t = 0.0f, amp = 1.0f, f = 2.3f;
-            for (int o = 0; o < 5; ++o) {
-                t += amp * std::sin(CG_PI * 2.0f * (u * f + 0.55f * std::sin(v * f * 1.6f) + 0.21f * o));
-                amp *= 0.52f;
-                f *= 1.87f;
-            }
-            const float vein = 0.5f + 0.5f * std::sin(t * 1.6f + v * 3.0f);
-            const float k = std::pow(vein, 0.65f);
-            Vec3 light(0.79f, 0.80f, 0.81f);
-            Vec3 dark(0.52f, 0.54f, 0.58f);
-            Vec3 c = dark * (1.0f - k) + light * k;
-
-            // 瓷砖缝：每 1/4 贴图一条暗缝
-            auto seam = [](float s) {
-                const float k = s * 4.0f - std::floor(s * 4.0f);
-                return (k < 0.012f || k > 0.988f) ? 1.0f : 0.0f;
-            };
-            const float g = std::max(seam(u), seam(v));
-            c = c * (1.0f - 0.45f * g);
-            tex.pixels[(size_t)y * size + x] = c;
-        }
-    return tex;
-}
-
-// 程序化竖砖墙面纹理（第二张贴图）：错缝排列的砖块 + 灰缝 + 颗粒噪声
-// 与地面的大理石纹理一起满足任务书"至少两张纹理"的要求
-inline Texture2D makeBrickTexture(int size)
-{
-    Texture2D tex(size, size);
-    const int rows = 6, cols = 4;                 // 一张贴图内 4 列 6 行砖
-    for (int y = 0; y < size; ++y)
-        for (int x = 0; x < size; ++x) {
-            const float u = (float)x / (float)size;
-            const float v = (float)y / (float)size;
-
-            const int row = (int)std::floor(v * (float)rows);
-            const float rowF = v * (float)rows - (float)row;
-            const float shift = (row & 1) ? 0.5f : 0.0f;      // 隔行错缝半块
-            const float uu = u * (float)cols + shift;
-            const float colF = uu - std::floor(uu);
-
-            // 灰缝：水平缝较宽，竖直缝稍窄
-            const float mh = 0.045f, mv = 0.030f;
-            const bool seam = (rowF < mh || rowF > 1.0f - mh ||
-                               colF < mv || colF > 1.0f - mv);
-
-            // 每块砖一个固定色相扰动（用行号/列号做哈希，保证可复现）
-            const int col = (int)std::floor(uu);
-            const float hsh = std::sin((float)(row * 37 + col * 91) * 12.9898f) * 43758.5453f;
-            const float rnd = hsh - std::floor(hsh);
-            const float grain = 0.5f + 0.5f * std::sin(x * 0.9f + y * 1.7f);
-
-            Vec3 brick(0.55f + 0.12f * rnd, 0.33f + 0.07f * rnd, 0.27f + 0.05f * rnd);
-            brick = brick * (0.92f + 0.14f * grain);
-            const Vec3 mortarCol(0.70f, 0.69f, 0.66f);
-            tex.pixels[(size_t)y * size + x] = seam ? mortarCol : brick;
-        }
+    Texture2D tex(1, 1);
+    tex.pixels[0] = c;
     return tex;
 }
 
@@ -186,8 +138,17 @@ inline bool loadSceneAssets(const std::string& dir, SceneAssets& a, int platform
            a.bunny.triCount(), a.teapot.triCount(), a.armadillo.triCount());
 
     a.platform = makePlatformSurface();
-    a.floorTex = makeMarbleTexture(256);
-    a.wallTex = makeBrickTexture(256);
+
+    // 两张纹理来自 assets/textures/*.bmp（ambientCG 的 CC0 贴图转成的 24 位 BMP）
+    const bool t1 = bmp::loadBMP(dir + "/textures/floor_marble.bmp", a.floorTex);
+    const bool t2 = bmp::loadBMP(dir + "/textures/wall_brick.bmp", a.wallTex);
+    if (!t1) a.floorTex = makeSolidTexture(Vec3(0.78f, 0.78f, 0.80f));
+    if (!t2) a.wallTex  = makeSolidTexture(Vec3(0.55f, 0.36f, 0.30f));
+    printf("[ASSETS] 纹理: floor=%dx%d wall=%dx%d (%s)\n",
+           a.floorTex.width, a.floorTex.height, a.wallTex.width, a.wallTex.height,
+           (t1 && t2) ? "BMP 读入成功" : "有缺失，已退化为纯色");
+    if (!t1) printf("[ASSET] 警告: 读不到 %s/textures/floor_marble.bmp，地面用纯色\n", dir.c_str());
+    if (!t2) printf("[ASSET] 警告: 读不到 %s/textures/wall_brick.bmp，墙面用纯色\n", dir.c_str());
     (void)platformSamples;
     a.ok = b1 && b2 && b3;
     return a.ok;
@@ -222,7 +183,6 @@ struct Scene {
     };
     std::vector<Batch> batches;
 
-    BSplineSurface platform;
     float platformTopY = 1.0f;
     Vec3  blockCenter{ hall::BLOCK_POS };
 
@@ -308,7 +268,6 @@ inline void addFloorGrid(std::vector<Vertex>& out, float half, int n, float uvPe
 inline Scene buildScene(const SceneAssets& assets, const SceneParams& p)
 {
     Scene sc;
-    sc.platform = assets.platform;
     sc.textures.push_back(assets.floorTex);   // 纹理 0：大理石地面
     sc.textures.push_back(assets.wallTex);    // 纹理 1：竖砖墙面
 
@@ -433,12 +392,12 @@ struct Camera {
 };
 
 struct RenderOptions {
-    int width = 800;
-    int height = 600;
+    int width = hall::VIEW_W;
+    int height = hall::VIEW_H;
     ShadingMode shading = ShadingMode::PHONG;
     bool enableShadow = true;
     Vec3 ambient{ 0.24f, 0.25f, 0.29f };
-    int shadowSize = 640;
+    int shadowSize = hall::SHADOW_SIZE;
     Vec3 clearColor{ 0.055f, 0.06f, 0.075f };
 
     // 【性能优化，不要求重写】复用上一帧的光源深度图：
@@ -450,7 +409,6 @@ struct RenderResult {
     FrameBuffer fb;
     FrameBuffer shadowMap;
     Mat4 view, proj, lightVP;
-    Camera cam;
     int shadowSize = 0;
 };
 
@@ -492,12 +450,6 @@ inline bool aabbInFrustum(const ViewFrustum& f, const Vec3& mn, const Vec3& mx)
     return true;
 }
 
-// 镜面墙中心（世界坐标）：反射 pass 用它判断镜面是否落在当前画面里
-inline Vec3 mirrorCenterWorld()
-{
-    return Vec3(hall::MIRROR_X, 2.1f, 0.5f);
-}
-
 // ---------------------------------------------------------------------------
 //  主 pass / 反射 pass 共用的 uniform 组装（材质、灯、阴影图、纹理）
 // ---------------------------------------------------------------------------
@@ -524,113 +476,23 @@ inline Uniforms makeBatchUniforms(const Scene& sc, const Scene::Batch& b, const 
     // 墙面/天花板不参与阴影接收：大面积掠射面用阴影图容易产生自阴影条纹，
     // 而本场景中它们也不承担展示投影的任务，直接关闭更干净
     u.enableShadow = opt.enableShadow && (b.mat != MAT_WALL && b.mat != MAT_CEILING);
-    u.shadowBias = 0.005f;
-    u.normalBias = 0.08f;
+    u.shadowBias = hall::SHADOW_BIAS;
+    u.normalBias = hall::NORMAL_BIAS;
     return u;
 }
 
 // ---------------------------------------------------------------------------
-//  镜面反射 pass（半分辨率平面反射，镜面墙 x = MIRROR_X）
-//  【演示加分项，不列入删码考核】只需要讲清三步：
-//  1) 镜面掩码：只把 MAT_MIRROR 画到临时缓冲，与主缓冲深度比较，
-//     深度一致的像素才是这一帧真正看得到的镜面（被展品挡住的部分不算）
-//  2) 镜像相机：eye/target 对镜面平面做镜像，半分辨率渲染全场景；
-//     打开世界空间裁剪面（只保留 x <= MIRROR_X 一侧），关闭背面剔除
-//  3) 合成：镜面像素 = 反射色 * reflectivity + 镜面本色 * (1 - reflectivity)
+//  镜面反射 pass 的实现在 mirror_pass.h（由本文件末尾包含）。
+//  【演示加分项，不纳入分工表、不列入删码考核】只要求讲清三步：
+//  镜面掩码 / 镜像相机 / 掩码合成。
 // ---------------------------------------------------------------------------
 inline void renderMirrorPass(const Scene& sc, const Camera& cam, const SceneParams& p,
-                             const RenderOptions& opt, RenderResult& R)
-{
-    const float MX = hall::MIRROR_X;
-    const Vec3 forward = (cam.target - cam.eye).normalize();
-
-    // 性能保护：相机不在镜面前方、或镜面中心不在画面内时整个 pass 跳过
-    bool mirrorOnScreen = false;
-    {
-        const Vec4 clip = R.proj * (R.view * Vec4(mirrorCenterWorld(), 1.0f));
-        if (clip.w > 1e-5f) {
-            const float inv = 1.0f / clip.w;
-            const float sx = (clip.x * inv * 0.5f + 0.5f) * (float)opt.width;
-            const float sy = (1.0f - (clip.y * inv * 0.5f + 0.5f)) * (float)opt.height;
-            mirrorOnScreen = (sx >= 0.0f && sx <= (float)opt.width &&
-                              sy >= 0.0f && sy <= (float)opt.height);
-        }
-    }
-    if (!mirrorOnScreen || forward.x <= 0.0f || cam.eye.x >= MX - 0.05f) return;
-
-    // ---- 1) 镜面掩码 ----
-    FrameBuffer mask(opt.width, opt.height);
-    mask.clearDepth(1.0f);
-    {
-        RenderState st;
-        st.depthOnly = true;                // 只要覆盖与深度
-        st.cullBackFace = false;
-        Pipeline mp(mask, st);
-        for (const Scene::Batch& b : sc.batches)
-            if (b.mat == MAT_MIRROR) {
-                std::vector<Vertex> verts(sc.tris.begin() + b.begin,
-                                          sc.tris.begin() + b.begin + b.count);
-                mp.renderDrawCall(verts, PrimitiveType::TRIANGLES,
-                                  makeBatchUniforms(sc, b, p, opt, R, R.view, R.proj, cam.eye));
-            }
-    }
-
-    // ---- 2) 镜像相机 ----
-    const int rw = std::max(64, opt.width / 2);
-    const int rh = std::max(64, opt.height / 2);
-    FrameBuffer refl(rw, rh);
-    refl.clear(opt.clearColor);
-    refl.clearDepth(1.0f);
-
-    const Vec3 reflEye(2.0f * MX - cam.eye.x, cam.eye.y, cam.eye.z);
-    const Vec3 reflTarget(2.0f * MX - cam.target.x, cam.target.y, cam.target.z);
-    const Mat4 reflView = lookAt(reflEye, reflTarget, cam.up);
-    const Mat4 reflProj = perspective(cam.fovy, (float)rw / (float)rh, cam.nearZ, cam.farZ);
-    const ViewFrustum reflFrustum = makeFrustum(reflProj * reflView);
-    {
-        RenderState st;
-        st.depthTest = true;
-        st.cullBackFace = false;      // 镜像相机的左右手系翻转，必须关剔除
-        Pipeline rp(refl, st);
-        for (const Scene::Batch& b : sc.batches) {
-            if (b.mat == MAT_MIRROR) continue;                     // 不把镜面本身画进反射
-            if (!aabbInFrustum(reflFrustum, b.bmin, b.bmax)) continue;   // 粗剔除
-            Uniforms u = makeBatchUniforms(sc, b, p, opt, R, reflView, reflProj, reflEye);
-            u.enableShadow = false;                 // 反射图不重算阴影，省一半开销
-            u.useClip = true;
-            u.clipNormal = Vec3(-1.0f, 0.0f, 0.0f);
-            u.clipD = -(MX - 0.01f);                // 只保留 x <= MX - 0.01
-            std::vector<Vertex> verts(sc.tris.begin() + b.begin,
-                                      sc.tris.begin() + b.begin + b.count);
-            rp.renderDrawCall(verts, PrimitiveType::TRIANGLES, u);
-        }
-    }
-
-    // ---- 3) 合成：把反射图水平翻转后贴回镜面像素 ----
-    //  镜像视图是右手系相机，得到的图像相对真实镜像是左右反的，
-    //  因此按 x -> rw-1-x 取样（这里不比较深度，只取颜色）
-    const Vec3 mirAlbedo = sc.mats[MAT_MIRROR].albedo;
-    const float k = std::min(0.92f, sc.mats[MAT_MIRROR].reflectivity);
-    for (int y = 0; y < opt.height; ++y)
-        for (int x = 0; x < opt.width; ++x) {
-            const int idx = R.fb.index(x, y);
-            const float d = mask.depth[(size_t)idx];
-            if (d >= 1.0f) continue;                                        // 没有镜面
-            if (std::fabs(d - R.fb.depth[(size_t)idx]) > 2e-4f) continue;    // 被挡住
-            int hx = (int)(((float)x + 0.5f) / (float)opt.width * (float)rw);
-            int hy = (int)(((float)y + 0.5f) / (float)opt.height * (float)rh);
-            hx = std::min(rw - 1, std::max(0, hx));
-            hy = std::min(rh - 1, std::max(0, hy));
-            const Vec3 c = refl.color[(size_t)hy * rw + (rw - 1 - hx)];
-            R.fb.color[(size_t)idx] = c * k + mirAlbedo * (1.0f - k);
-        }
-}
+                             const RenderOptions& opt, RenderResult& R);
 
 inline RenderResult renderScene(const Scene& sc, const Camera& cam,
                                 const SceneParams& p, const RenderOptions& opt)
 {
     RenderResult R;
-    R.cam = cam;
     R.fb.resize(opt.width, opt.height);
     R.fb.clear(opt.clearColor);
     R.fb.clearDepth(1.0f);
@@ -639,7 +501,7 @@ inline RenderResult renderScene(const Scene& sc, const Camera& cam,
     // 【性能优化，不要求重写】相机移动不影响光源视角的深度图，
     // 交互时可以把上一帧的深度图直接搬过来，省掉整个阴影 pass
     const Mat4 lightView = lookAt(p.lightPos, p.lightTarget, Vec3(0, 1, 0));
-    const Mat4 lightProj = ortho(-13.0f, 13.0f, -13.0f, 13.0f, 0.4f, 34.0f);
+    const Mat4 lightProj = ortho(-13.0f, 13.0f, -13.0f, 13.0f, hall::SHADOW_NEAR, hall::SHADOW_FAR);
     R.lightVP = lightProj * lightView;
     if (opt.shadowSource && opt.shadowSource->width > 0) {
         R.shadowMap = *opt.shadowSource;
@@ -661,8 +523,7 @@ inline RenderResult renderScene(const Scene& sc, const Camera& cam,
             u.cameraPos = p.lightPos;
             u.lightVP = R.lightVP;
             u.enableShadow = false;
-            std::vector<Vertex> verts(sc.tris.begin() + b.begin, sc.tris.begin() + b.begin + b.count);
-            pipe.renderDrawCall(verts, PrimitiveType::TRIANGLES, u);
+            pipe.renderDrawCallRange(sc.tris, b.begin, b.count, PrimitiveType::TRIANGLES, u);
         }
     }
 
@@ -680,10 +541,8 @@ inline RenderResult renderScene(const Scene& sc, const Camera& cam,
         Pipeline pipe(R.fb, st);
         for (const Scene::Batch& b : sc.batches) {
             if (!aabbInFrustum(frustum, b.bmin, b.bmax)) continue;
-            std::vector<Vertex> verts(sc.tris.begin() + b.begin,
-                                      sc.tris.begin() + b.begin + b.count);
-            pipe.renderDrawCall(verts, PrimitiveType::TRIANGLES,
-                                makeBatchUniforms(sc, b, p, opt, R, R.view, R.proj, cam.eye));
+            pipe.renderDrawCallRange(sc.tris, b.begin, b.count, PrimitiveType::TRIANGLES,
+                                     makeBatchUniforms(sc, b, p, opt, R, R.view, R.proj, cam.eye));
         }
     }
 
@@ -691,3 +550,9 @@ inline RenderResult renderScene(const Scene& sc, const Camera& cam,
     renderMirrorPass(sc, cam, p, opt, R);
     return R;
 }
+
+// ---------------------------------------------------------------------------
+//  镜面反射 pass 的实现放在文件末尾包含：它要用上方定义的 Scene / Camera /
+//  RenderOptions / RenderResult / makeFrustum / aabbInFrustum / makeBatchUniforms。
+// ---------------------------------------------------------------------------
+#include "mirror_pass.h"

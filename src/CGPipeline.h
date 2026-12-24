@@ -475,10 +475,22 @@ public:
                         PrimitiveType type,
                         const Uniforms& uniforms)
     {
+        renderDrawCallRange(vertices, 0, vertices.size(), type, uniforms);
+    }
+
+    // 只处理 [begin, begin+count) 这段连续顶点（相当于 glDrawArrays 的 first/count）。
+    // 场景的顶点按材质批次连续存放，用它就不必为每个批次整份拷贝一次顶点数组。
+    void renderDrawCallRange(const std::vector<Vertex>& vertices, size_t begin, size_t count,
+                             PrimitiveType type, const Uniforms& uniforms)
+    {
+        if (begin >= vertices.size()) return;
+        count = std::min(count, vertices.size() - begin);
+        const Vertex* vs = vertices.data() + begin;
+
         // ---- 阶段 1：顶点着色器 ----
         std::vector<Varying> varyings;
-        varyings.reserve(vertices.size());
-        for (const Vertex& v : vertices) varyings.push_back(vertexShader(v, uniforms));
+        varyings.reserve(count);
+        for (size_t i = 0; i < count; ++i) varyings.push_back(vertexShader(vs[i], uniforms));
 
         // ---- 阶段 2：图元组装 ----
         std::vector<Primitive> prims;

@@ -93,11 +93,20 @@ struct App {
     {
         Vec3 p = route.eval(sParam);
         cam.eye = Vec3(p.x, eyeHeight, p.z);
-        cam.target = hall::STOP_A_TARGET;
+        if (roam) {
+            // 漫游 = 绕中央展台转圈看展品：视线始终指向展厅中心（原点上方展品中部）。
+            // 相机沿环线匀速移动，target 固定在中心，视线随位置连续扫过展台，
+            // 转弯弧段方向自然过渡，不出现前进方向或钉死停留点带来的跳跃。
+            cam.target = Vec3(0.0f, 1.0f, 0.0f);
+        } else {
+            // 手动模式（↑↓/机位预设）保持原有朝向逻辑，不影响既有调用。
+            cam.target = hall::STOP_A_TARGET;
+        }
     }
 };
 
-static void renderApp(App& app, int w = 800, int h = 600, int shadowSize = 640)
+static void renderApp(App& app, int w = hall::VIEW_W, int h = hall::VIEW_H,
+                      int shadowSize = hall::SHADOW_SIZE)
 {
     RenderOptions opt;
     opt.width = w;
@@ -152,36 +161,32 @@ static void printModelInfo(const SceneAssets& a)
 // ---------------------------------------------------------------------------
 //  批量出图
 // ---------------------------------------------------------------------------
-static void saveWithHud(FrameBuffer& fb, const std::string& path,
-                        const std::vector<std::string>& lines)
+// 指定机位渲染一张图并叠加说明文字（--capture 里的一次性机位都用它，
+// 免得每张图都重复写 "建 Camera + 填 RenderOptions + renderScene + 取 fb"）
+static void renderShot(const Scene& sc, const SceneParams& p, const Vec3& eye, const Vec3& target,
+                       const RenderOptions& opt, const char* path,
+                       const std::vector<std::string>& caption)
 {
-    overlayText(fb, lines, 14, fb.height - 26 * (int)lines.size() - 12, 24, 16);
-    fb.savePPM(path.c_str());
-    std::string png = path;
-    const size_t dot = png.rfind('.');
-    if (dot != std::string::npos) png = png.substr(0, dot);
-    pngw::savePNG(fb, (png + ".png").c_str());
-    printf("[OUT] %s / .png\n", path.c_str());
+    Camera c;
+    c.eye = eye;
+    c.target = target;
+    FrameBuffer fb = renderScene(sc, c, p, opt).fb;
+    saveFrameWithCaption(fb, path, caption);
 }
 
 static int runCapture(App& app)
 {
     ensureDir("output");
-    const int W = 900, H = 660;
+    const int W = hall::VIEW_W, H = hall::VIEW_H;
 
     // ---- 0. 全景：一次看全展厅要素（三件展品 / 展台 / 挡光块 / 纹理地面 / 镜面墙）----
     {
-        Camera c;
-        c.eye = Vec3(-7.6f, 5.4f, 8.2f);
-        c.target = Vec3(0.8f, 0.8f, -1.4f);
-        c.fovy = 52.0f;
         RenderOptions opt;
         opt.width = W;
         opt.height = H;
-        RenderResult r = renderScene(app.scene, c, app.params, opt);
-        FrameBuffer fb = r.fb;
-        saveWithHud(fb, "output/00_overview.ppm",
-                    { "展厅全景（要素总览）：地面纹理 / B样条展台 / 兔子#1 / 茶壶#2 / 犰狳#3 / 挡光块 / 镜面墙" });
+        renderShot(app.scene, app.params, Vec3(-7.6f, 5.4f, 8.2f), Vec3(0.8f, 0.8f, -1.4f),
+                   opt, "output/00_overview.ppm",
+                   { "展厅全景（要素总览）：地面纹理 / B样条展台 / 兔子#1 / 茶壶#2 / 犰狳#3 / 挡光块 / 镜面墙" });
     }
 
     // ---- 1. 停留点 A 主视图（Phong + 阴影）----
@@ -190,26 +195,22 @@ static int runCapture(App& app)
     renderApp(app, W, H);
     {
         FrameBuffer fb = app.frame;
-        saveWithHud(fb, "output/01_main_view_A.ppm",
-                    { "停留点 A：Phong 着色 + Shadow Mapping 阴影",
-                      "展台(B样条自由曲面) / 兔子#1 / 茶壶#2 / 犰狳#3 / 挡光块 / 纹理地面" });
+        saveFrameWithCaption(fb, "output/01_main_view_A.ppm",
+                             { "停留点 A：Phong 着色 + Shadow Mapping 阴影",
+                               "展台(B样条自由曲面) / 兔子#1 / 茶壶#2 / 犰狳#3 / 挡光块 / 纹理地面" });
     }
 
     // ---- 1b. 镜面反射视图（与按 2 键的机位一致，便于和光追图对照）----
     {
-        Camera c;
-        c.eye = hall::STOP_A_EYE;
-        c.target = hall::STOP_A2_TARGET;
         RenderOptions opt;
         opt.width = W;
         opt.height = H;
         opt.shading = app.shading;
         opt.enableShadow = app.shadowOn;
-        RenderResult r = renderScene(app.scene, c, app.params, opt);
-        FrameBuffer fb = r.fb;
-        saveWithHud(fb, "output/01b_mirror_view.ppm",
-                    { "停留点 A 转向镜面墙：光栅化管线的平面反射 pass（半分辨率 + 世界空间裁剪面）",
-                      "与 04/05 同机位 CPU 光追的镜面反射结果对照" });
+        renderShot(app.scene, app.params, hall::STOP_A_EYE, hall::STOP_A2_TARGET, opt,
+                   "output/01b_mirror_view.ppm",
+                   { "停留点 A 转向镜面墙：光栅化管线的平面反射 pass（半分辨率 + 世界空间裁剪面）",
+                     "与 04/05 同机位 CPU 光追的镜面反射结果对照" });
     }
 
     // ---- 2. 三种着色模式对照 ----
@@ -219,7 +220,7 @@ static int runCapture(App& app)
         app.shading = modes[i];
         renderApp(app, W, H);
         FrameBuffer fb = app.frame;
-        saveWithHud(fb, sfmt("output/02_shading_%s.ppm", mname[i]),
+        saveFrameWithCaption(fb, sfmt("output/02_shading_%s.ppm", mname[i]).c_str(),
                     { sfmt("着色模式：%s（同一机位、同一场景）", mname[i]) });
     }
     app.shading = ShadingMode::PHONG;
@@ -228,7 +229,7 @@ static int runCapture(App& app)
     renderApp(app, W, H);
     {
         FrameBuffer sm = visualizeDepth(app.last.shadowMap);
-        saveWithHud(sm, "output/03_light_depth_map.ppm",
+        saveFrameWithCaption(sm, "output/03_light_depth_map.ppm",
                     { "Shadow Mapping 光源深度图（近亮远暗，640×640）" });
     }
 
@@ -243,16 +244,16 @@ static int runCapture(App& app)
         c.eye = hall::STOP_A_EYE;
         c.target = hall::STOP_A_TARGET;
         auto t0 = std::chrono::high_resolution_clock::now();
-        FrameBuffer rt1 = raytraceImage(app.scene, rt, c, 480, 360, rtp);
+        FrameBuffer rt1 = raytraceImage(app.scene, rt, c, hall::RT_W, hall::RT_H, rtp);
         auto t1 = std::chrono::high_resolution_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         RTParams off = rtp;
         off.enableIndirect = false;
-        FrameBuffer rt0 = raytraceImage(app.scene, rt, c, 480, 360, off);
+        FrameBuffer rt0 = raytraceImage(app.scene, rt, c, hall::RT_W, hall::RT_H, off);
 
-        saveWithHud(rt1, "output/04_raytrace_indirect_on.ppm",
+        saveFrameWithCaption(rt1, "output/04_raytrace_indirect_on.ppm",
                     { "CPU 光追（同机位）· 一次间接光：开", sfmt("480×360, %.0f ms", ms) });
-        saveWithHud(rt0, "output/05_raytrace_indirect_off.ppm",
+        saveFrameWithCaption(rt0, "output/05_raytrace_indirect_off.ppm",
                     { "CPU 光追（同机位）· 一次间接光：关" });
     }
 
@@ -274,9 +275,9 @@ static bool   g_showDepthMap = false;     // D 键：把光源深度图直接显
 // 交互预览渲染分辨率：与窗口客户区一致（900x660），1:1 上屏，不再放大模糊。
 // 实测单帧耗时几乎与分辨率无关（固定开销在顶点/裁剪/阴影 pass），
 // 所以用原生分辨率既清晰又不额外付费；阴影图用 448 省一点阴影 pass 时间。
-static int    g_viewW = 900;
-static int    g_viewH = 660;
-static int    g_viewShadow = 448;
+static int    g_viewW = hall::VIEW_W;
+static int    g_viewH = hall::VIEW_H;
+static int    g_viewShadow = hall::SHADOW_SIZE_FAST;
 
 static void presentBuffer(const FrameBuffer& fb)
 {
@@ -321,6 +322,32 @@ static void renderAndPresent(App& app)
     presentCurrent(app);
 }
 
+// ---------------------------------------------------------------------------
+//  三个机位预设（1/2/3 键）：fromRoute=true 表示"按路线参数 s 重建相机"
+// ---------------------------------------------------------------------------
+struct CamPreset {
+    Vec3  eye, target;      // fromRoute=false 时用
+    float sParam, eyeH;     // 路线参数与眼高
+    bool  fromRoute;
+    const char* tip;
+};
+
+static const CamPreset kPresets[3] = {
+    { hall::STOP_A_EYE,  hall::STOP_A_TARGET,  STOP_A_PARAM, 1.60f, false, "停留点 A" },
+    { hall::STOP_A_EYE,  hall::STOP_A2_TARGET, STOP_A_PARAM, 1.60f, false, "转向镜面墙" },
+    { Vec3(0, 0, 0),     Vec3(0, 0, 0),        0.11f,        0.55f, true,  "低机位（实验一）" },
+};
+
+static void applyPreset(App& app, int i)
+{
+    const CamPreset& pr = kPresets[i];
+    app.sParam = pr.sParam;
+    app.eyeHeight = pr.eyeH;
+    if (pr.fromRoute) app.resetCamFromRoute();
+    else { app.cam.eye = pr.eye; app.cam.target = pr.target; }
+    printf("[KEY] %d -> %s\n", i + 1, pr.tip);
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
     App* app = g_app;
     switch (msg) {
@@ -340,27 +367,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
             app->sParam -= 0.006f; app->resetCamFromRoute();
             printf("[KEY] DOWN -> s=%.3f\n", app->sParam);
             break;
-        case '1':
-            app->sParam = STOP_A_PARAM;
-            app->eyeHeight = 1.60f;
-            app->cam.eye = hall::STOP_A_EYE;
-            app->cam.target = hall::STOP_A_TARGET;
-            printf("[KEY] 1 -> 停留点 A\n");
+        case '1': case '2': case '3':
+            applyPreset(*app, wp - '1');
             break;
-        case '2':
-            app->sParam = STOP_A_PARAM;
-            app->eyeHeight = 1.60f;
-            app->cam.eye = hall::STOP_A_EYE;
-            app->cam.target = hall::STOP_A2_TARGET;   // 同一驻足点，转向镜面墙（实验三）
-            printf("[KEY] 2 -> 转向镜面墙\n");
-            break;
-        case '3': {
-            app->sParam = 0.11f;
-            app->eyeHeight = 0.55f;                    // 低机位（实验一：近裁剪面）
-            app->resetCamFromRoute();
-            printf("[KEY] 3 -> 低机位（实验一）\n");
-            break;
-        }
         case 'G':
             app->shading = (app->shading == ShadingMode::FLAT) ? ShadingMode::GOURAUD
                          : (app->shading == ShadingMode::GOURAUD ? ShadingMode::PHONG
@@ -487,7 +496,11 @@ static int runWindow(App& app)
         const DWORD dt = now - last;
         if (app.roam && dt >= 33) {
             last = now;
-            app.sParam += 0.0018f * (float)dt;
+            // 匀速推进：用固定每帧步长，而不是按真实 dt 累积。
+            // 渲染一帧耗时 275~501ms 且忽快忽慢，按 dt 累积会让 sParam 步进
+            // 忽大忽小，表现为位置一顿一顿/微瞬移。固定步长保证全程匀速连续。
+            app.sParam += 0.0012f;
+            if (app.sParam >= 1.0f) app.sParam -= 1.0f;   // 环线闭合取模
             app.resetCamFromRoute();
             renderAndPresent(app);
         }
@@ -503,16 +516,6 @@ static int runWindow(App&) { return 0; }
 // ---------------------------------------------------------------------------
 //  入口
 // ---------------------------------------------------------------------------
-// 把程序生成的纹理导出成图片，作为交付包里的"资源：模型 + 纹理图片"
-// （纹理由本工程代码生成、不是下载的图片；导出后老师可直接核对/归档）
-static void dumpTexturePNG(const Texture2D& tex, const char* path)
-{
-    FrameBuffer fb(tex.width, tex.height);
-    fb.color = tex.pixels;
-    pngw::savePNG(fb, path);
-    printf("[ASSET] 导出纹理 %s (%d x %d)\n", path, tex.width, tex.height);
-}
-
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
@@ -539,15 +542,6 @@ int main(int argc, char** argv)
         return 1;
     }
     if (mode == "info") { printModelInfo(app.assets); return 0; }
-
-    // 导出两张程序化纹理的图片文件（交付包要求"资源：模型 + 纹理图片"）
-    {
-        const std::string texDir = assetsDir + "/textures";
-        ensureDir(assetsDir.c_str());
-        ensureDir(texDir.c_str());
-        dumpTexturePNG(app.assets.floorTex, (texDir + "/floor_marble.png").c_str());
-        dumpTexturePNG(app.assets.wallTex,  (texDir + "/wall_brick.png").c_str());
-    }
 
     app.params.platformSamples = platformSamples;
     app.route = makeLoopRoute(8.4f, 1.70f);
