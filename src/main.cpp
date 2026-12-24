@@ -2,6 +2,7 @@
 //  main.cpp —— 《迷你三维展厅》主程序（入口 / 窗口 / 批量出图）
 //  负责人：⑤ 陈昕烨（漫游交互、HUD 与按键调度、PNG 输出流程）
 //          ④ 金毅洋（B/L 按键的灯光与挡光块状态机、buildScene 重建）
+//          ⑥ 周彦廷（T 键的同机位光追调用与结果替换）
 //
 //  【模块说明】
 //  输入：命令行参数（--capture/--info/--platform/--assets）与键盘消息
@@ -84,6 +85,9 @@ struct App {
     FrameBuffer frame;
     RenderResult last;
     bool needRender = true;
+    // 【性能优化，不要求重写】光源深度图缓存：相机移动时灯与挡光块都没变，
+    // 阴影 pass 的结果可以整帧复用；只有换场景/换灯/移动挡光块才置 false
+    bool shadowCached = false;
 
     void resetCamFromRoute()
     {
@@ -93,17 +97,20 @@ struct App {
     }
 };
 
-static void renderApp(App& app, int w = 800, int h = 600)
+static void renderApp(App& app, int w = 800, int h = 600, int shadowSize = 640)
 {
     RenderOptions opt;
     opt.width = w;
     opt.height = h;
     opt.shading = app.shading;
     opt.enableShadow = app.shadowOn;
-    // 交互预览（≤500 宽）用小尺寸阴影图；批量出图保持 640 高质量
-    opt.shadowSize = (w <= 500) ? 384 : 640;
+    // 交互预览用稍小的阴影图（省的是顶点/阴影 pass 的固定开销），批量出图保持 640
+    opt.shadowSize = shadowSize;
+    // 相机在动、灯和挡光块没变时，复用上一帧的光源深度图，省掉整个阴影 pass
+    opt.shadowSource = app.shadowCached ? &app.last.shadowMap : nullptr;
     auto t0 = std::chrono::high_resolution_clock::now();
     app.last = renderScene(app.scene, app.cam, app.params, opt);
+    app.shadowCached = true;
     auto t1 = std::chrono::high_resolution_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -118,7 +125,7 @@ static void renderApp(App& app, int w = 800, int h = 600)
             app.cam.eye.x, app.cam.eye.y, app.cam.eye.z, shName,
             app.shadowOn ? "开" : "关", ms, w, h),
         "空格 自动漫游 | ↑↓ 沿路线移动 | 1 停留点A | 2 转向镜面墙 | 3 低机位(实验一)",
-        "G 着色模式 | S 阴影开关 | B 挡光块 | L 光源 | T 同机位光追 | F 截图 | Esc 退出"
+        "G 着色模式 | S 阴影开关 | B 挡光块 | L 光源 | D 光源深度图 | T 同机位光追 | F 截图 | Esc 退出"
     };
     overlayText(app.last.fb, hud, 14, 12, 24);
     app.frame = app.last.fb;
@@ -188,6 +195,23 @@ static int runCapture(App& app)
                       "展台(B样条自由曲面) / 兔子#1 / 茶壶#2 / 犰狳#3 / 挡光块 / 纹理地面" });
     }
 
+    // ---- 1b. 镜面反射视图（与按 2 键的机位一致，便于和光追图对照）----
+    {
+        Camera c;
+        c.eye = hall::STOP_A_EYE;
+        c.target = hall::STOP_A2_TARGET;
+        RenderOptions opt;
+        opt.width = W;
+        opt.height = H;
+        opt.shading = app.shading;
+        opt.enableShadow = app.shadowOn;
+        RenderResult r = renderScene(app.scene, c, app.params, opt);
+        FrameBuffer fb = r.fb;
+        saveWithHud(fb, "output/01b_mirror_view.ppm",
+                    { "停留点 A 转向镜面墙：光栅化管线的平面反射 pass（半分辨率 + 世界空间裁剪面）",
+                      "与 04/05 同机位 CPU 光追的镜面反射结果对照" });
+    }
+
     // ---- 2. 三种着色模式对照 ----
     const ShadingMode modes[3] = { ShadingMode::FLAT, ShadingMode::GOURAUD, ShadingMode::PHONG };
     const char* mname[3] = { "Flat", "Gouraud", "Phong" };
@@ -246,10 +270,13 @@ static int runCapture(App& app)
 static App*   g_app = nullptr;
 static HWND   g_hwnd = nullptr;
 static bool   g_showRaytrace = false;
-// 交互预览渲染分辨率（窗口尺寸不变，StretchDIBits 拉伸上屏）：
-// 480x352 像素量约为 900x660 的 28%，配合 384 阴影图，单帧耗时约降 70%
-static int    g_viewW = 480;
-static int    g_viewH = 352;
+static bool   g_showDepthMap = false;     // D 键：把光源深度图直接显示在窗口里
+// 交互预览渲染分辨率：与窗口客户区一致（900x660），1:1 上屏，不再放大模糊。
+// 实测单帧耗时几乎与分辨率无关（固定开销在顶点/裁剪/阴影 pass），
+// 所以用原生分辨率既清晰又不额外付费；阴影图用 448 省一点阴影 pass 时间。
+static int    g_viewW = 900;
+static int    g_viewH = 660;
+static int    g_viewShadow = 448;
 
 static void presentBuffer(const FrameBuffer& fb)
 {
@@ -281,8 +308,20 @@ static void presentBuffer(const FrameBuffer& fb)
     ReleaseDC(g_hwnd, dc);
 }
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+// 交互渲染 + 上屏：D 键打开时改为显示光源深度图（任务书要求“彩色画面和光源深度图都能看”）
+static void presentCurrent(App& app)
 {
+    if (g_showDepthMap) presentBuffer(visualizeDepth(app.last.shadowMap));
+    else                presentBuffer(app.frame);
+}
+
+static void renderAndPresent(App& app)
+{
+    renderApp(app, g_viewW, g_viewH, g_viewShadow);
+    presentCurrent(app);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
     App* app = g_app;
     switch (msg) {
     case WM_KEYDOWN:
@@ -334,10 +373,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             app->shadowOn = !app->shadowOn;
             printf("[KEY] S -> 阴影 %s\n", app->shadowOn ? "开" : "关");
             break;
+        case 'D':
+            g_showDepthMap = !g_showDepthMap;
+            printf("[KEY] D -> 光源深度图 %s\n", g_showDepthMap ? "显示" : "关闭");
+            break;
         case 'B':
             app->params.blockPos = (app->params.blockPos.x < 2.6f)
                                  ? hall::BLOCK_POS_MOVED : hall::BLOCK_POS;
             app->scene = buildScene(app->assets, app->params);
+            app->shadowCached = false;          // 场景变了：光源深度图必须重算
             printf("[KEY] B -> 挡光块 x=%.2f\n", app->params.blockPos.x);
             break;
         case 'L': {
@@ -348,6 +392,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                  Vec3(-2.4f, 3.2f, 1.0f) };
             app->params.lightPos = lp[li];
             app->scene = buildScene(app->assets, app->params);
+            app->shadowCached = false;          // 换灯：光源深度图必须重算
             printf("[KEY] L -> 光源 #%d (%.1f, %.1f, %.1f)\n", li, lp[li].x, lp[li].y, lp[li].z);
             break;
         }
@@ -376,8 +421,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         // 关键修复：任何状态改变的按键都要"重新渲染 + 立即上屏"，
         // 否则只会重画旧帧，看起来像按键没反应（此前只有空格能用就是这个原因）
-        renderApp(*app, g_viewW, g_viewH);
-        presentBuffer(app->frame);
+        renderAndPresent(*app);
         return 0;
 
     case WM_ERASEBKGND:
@@ -388,7 +432,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(hwnd, &ps);
         (void)dc;
         EndPaint(hwnd, &ps);
-        if (app && app->frame.width > 0) presentBuffer(app->frame);
+        if (app && app->frame.width > 0) presentCurrent(*app);
         return 0;
     }
     case WM_SIZE:
@@ -424,13 +468,12 @@ static int runWindow(App& app)
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
 
-    printf("窗口已打开：空格自动漫游 / 1 停留点A / 2 镜面墙 / 3 低机位 / G 着色 / S 阴影 / B 挡光块 / L 光源 / T 光追 / F 截图 / Esc 退出\n");
-    printf("交互预览分辨率 %dx%d（拉伸到窗口显示）；--capture 出图仍为 900x660 高质量\n", g_viewW, g_viewH);
+    printf("窗口已打开：空格自动漫游 / 1 停留点A / 2 镜面墙 / 3 低机位 / G 着色 / S 阴影 / B 挡光块 / L 光源 / D 光源深度图 / T 光追 / F 截图 / Esc 退出\n");
+    printf("交互预览渲染 %dx%d，与窗口客户区 1:1 上屏（不再放大模糊）；--capture 出图为 900x660\n", g_viewW, g_viewH);
 
     app.cam.eye = hall::STOP_A_EYE;
     app.cam.target = hall::STOP_A_TARGET;
-    renderApp(app, g_viewW, g_viewH);
-    presentBuffer(app.frame);
+    renderAndPresent(app);
 
     MSG msg;
     DWORD last = GetTickCount();
@@ -446,8 +489,7 @@ static int runWindow(App& app)
             last = now;
             app.sParam += 0.0018f * (float)dt;
             app.resetCamFromRoute();
-            renderApp(app, g_viewW, g_viewH);
-            presentBuffer(app.frame);
+            renderAndPresent(app);
         }
         else {
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 20, QS_ALLINPUT);
@@ -461,6 +503,16 @@ static int runWindow(App&) { return 0; }
 // ---------------------------------------------------------------------------
 //  入口
 // ---------------------------------------------------------------------------
+// 把程序生成的纹理导出成图片，作为交付包里的"资源：模型 + 纹理图片"
+// （纹理由本工程代码生成、不是下载的图片；导出后老师可直接核对/归档）
+static void dumpTexturePNG(const Texture2D& tex, const char* path)
+{
+    FrameBuffer fb(tex.width, tex.height);
+    fb.color = tex.pixels;
+    pngw::savePNG(fb, path);
+    printf("[ASSET] 导出纹理 %s (%d x %d)\n", path, tex.width, tex.height);
+}
+
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
@@ -487,6 +539,15 @@ int main(int argc, char** argv)
         return 1;
     }
     if (mode == "info") { printModelInfo(app.assets); return 0; }
+
+    // 导出两张程序化纹理的图片文件（交付包要求"资源：模型 + 纹理图片"）
+    {
+        const std::string texDir = assetsDir + "/textures";
+        ensureDir(assetsDir.c_str());
+        ensureDir(texDir.c_str());
+        dumpTexturePNG(app.assets.floorTex, (texDir + "/floor_marble.png").c_str());
+        dumpTexturePNG(app.assets.wallTex,  (texDir + "/wall_brick.png").c_str());
+    }
 
     app.params.platformSamples = platformSamples;
     app.route = makeLoopRoute(8.4f, 1.70f);

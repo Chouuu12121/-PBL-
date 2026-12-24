@@ -62,6 +62,7 @@ struct HitInfo {
 struct TraceDebug {
     bool  valid = false;
     Vec3  mirrorPoint;      // 镜面上的点
+    Vec3  mirrorNormal;     // 镜面命中点处、朝向入射射线的法线
     Vec3  reflectDir;       // 反射射线方向
     int   hitMat = -1;      // 反射命中的物体（材质号）
     float hitT = 0.0f;      // 反射命中距离
@@ -348,6 +349,7 @@ inline Vec3 traceRay(const RTScene& rt, const Scene& sc, const RTParams& p,
             const bool any = rt.intersect(r2, 1e-4f, 1e30f, h2);
             dbg->valid = true;
             dbg->mirrorPoint = P;
+            dbg->mirrorNormal = N;
             dbg->reflectDir = r2.d;
             dbg->hitMat = any ? rt.tris[h2.tri].mat : -1;
             dbg->hitT = any ? h2.t : -1.0f;

@@ -1,8 +1,10 @@
 #pragma once
 // ===========================================================================
 //  experiments.h —— 三个"只改一个条件"的对照实验
-//  负责人：④ 金毅洋（实验二：相机/光源/接收面固定，只移动挡光块）
-//          ⑤ 陈昕烨（实验一：近裁剪面与透视校正 UV；实验三：镜面反射记录）
+//  负责人：② 徐思磊（实验一：近裁剪面与透视校正 UV）
+//          ④ 金毅洋（实验二：相机/光源/接收面固定，只移动挡光块）
+//          ⑥ 周彦廷（实验三：镜面反射路径与命中物体记录）
+//          ⑤ 陈昕烨（ExpLog、实验图像保存与统一运行入口）
 //
 //  【模块说明】
 //  输入：Scene / SceneAssets / SceneParams / Route（与演示完全同一份状态）
@@ -176,7 +178,7 @@ inline void experiment1(const Scene& sc, const SceneAssets& assets,
     log.line("");
     log.line("================================================================");
     log.line("实验一：几何与纹理 —— 带纹理地面跨过近裁剪平面");
-    log.line("① 输入：相机沿三次贝塞尔路线的低机位段（y=0.55）从 P_before 移动到 P_after；");
+    log.line("① 输入：路线参数 s 从 0.095 变为 0.155，低机位 y=0.15，near=0.10；");
     log.line("        场景、光源、展台、地面纹理全部不变，唯一变量是相机位置。");
     log.line("② 预测：地面三角面被近裁剪面切开，切口位置随相机前移而移动；");
     log.line("        切口处 UV 必须按裁剪空间插值（等价于透视校正），否则纹理会拉伸错位。");
@@ -280,6 +282,19 @@ inline void experiment2(const SceneAssets& assets, const SceneParams& params,
              hall::BLOCK_POS_MOVED.x);
     log.line("② 预测：观察点 P（挡光块初始位置的投影阴影中心）先处于阴影，");
     log.line("        挡光块移走后 P 恢复受光；P 在相机画面中始终可见、位置不变。");
+    log.line("  相机 eye = (%.3f, %.3f, %.3f)，target = (%.3f, %.3f, %.3f)，fov = 52°。",
+             hall::STOP_A_EYE.x, hall::STOP_A_EYE.y, hall::STOP_A_EYE.z,
+             hall::STOP_A_TARGET.x, hall::STOP_A_TARGET.y, hall::STOP_A_TARGET.z);
+    log.line("  灯 L = (%.2f, %.2f, %.2f)，lightTarget = (%.2f, %.2f, %.2f)。",
+             params.lightPos.x, params.lightPos.y, params.lightPos.z,
+             params.lightTarget.x, params.lightTarget.y, params.lightTarget.z);
+    log.line("  挡光块 A = (%.2f, %.2f, %.2f) → B = (%.2f, %.2f, %.2f)，半尺寸 = (%.2f, %.2f, %.2f)。",
+             hall::BLOCK_POS.x, hall::BLOCK_POS.y, hall::BLOCK_POS.z,
+             hall::BLOCK_POS_MOVED.x, hall::BLOCK_POS_MOVED.y, hall::BLOCK_POS_MOVED.z,
+             hall::BLOCK_HALF.x, hall::BLOCK_HALF.y, hall::BLOCK_HALF.z);
+    log.line("  阴影图 = 640×640，正交范围 [-13,13]，near/far = 0.4/34.0。");
+    log.line("  实际着色：normalBias = 0.08（世界单位），bias = 0.005×(1.2-ndl)+0.0008（归一化深度）。");
+    log.line("  本日志用未偏移的 P 独立复核，判定容差 bias = 0.05（世界单位），两者不可混用。");
 
     // 观察点 P：阴影 pass 用的是"正交投影 + 平行光线"（Shadow Mapping 常见做法），
     // 阴影方向 = 光源轴向 f 在地面的投影（不是从灯到物体的径向），据此把挡光块中心投到 y=0
@@ -287,8 +302,15 @@ inline void experiment2(const SceneAssets& assets, const SceneParams& params,
     const float kGround = -params.blockPos.y / lightAxis.y;
     const Vec3 P0(params.blockPos.x + lightAxis.x * kGround, 0.0f,
                   params.blockPos.z + lightAxis.z * kGround);
+    const float predictedLightDepth = (P0 - params.lightPos).dot(lightAxis);
+    const Vec3 blockTop = hall::BLOCK_POS + Vec3(0.0f, hall::BLOCK_HALF.y, 0.0f);
+    const float predictedBlockTopDepth = (blockTop - params.lightPos).dot(lightAxis);
     log.line("");
-    log.line("  观察点 P = 挡光块中心沿光源轴向投到地面: (%.4f, %.4f, %.4f)", P0.x, P0.y, P0.z);
+    log.line("  光源轴向 a = normalize(lightTarget-L) = (%.6f, %.6f, %.6f)，kGround = %.6f。",
+             lightAxis.x, lightAxis.y, lightAxis.z, kGround);
+    log.line("  P = blockA + kGround*a，再把 y 置 0 = (%.4f, %.4f, %.4f)。", P0.x, P0.y, P0.z);
+    log.line("  解析预测：lightDepth(P) = dot(P-L,a) = %.4f；挡光块顶面中心深度 = %.4f。",
+             predictedLightDepth, predictedBlockTopDepth);
 
     Camera cam;
     cam.eye = hall::STOP_A_EYE;
@@ -391,7 +413,7 @@ inline void experiment3(const SceneAssets& assets, const SceneParams& params, Ex
     log.line("        唯一变量 = 茶壶#2 从 (%.2f, %.2f) 移到 (%.2f, %.2f)。",
              hall::TEAPOT_BASE.x, hall::TEAPOT_BASE.z, hall::TEAPOT_MOVED.x, hall::TEAPOT_MOVED.z);
     log.line("② 预测：茶壶遮挡反射光路时，镜面里看到的是茶壶#2；");
-    log.line("        移开茶壶后，同一条反射射线会打到视野之外的兔子#1。");
+    log.line("        移开茶壶后，同一条反射射线会打到位于相机后方的兔子#1（不是被镜墙遮挡）。");
 
     SceneParams pBefore = params;
     SceneParams pAfter = params;
@@ -415,6 +437,23 @@ inline void experiment3(const SceneAssets& assets, const SceneParams& params, Ex
     cam.target = hall::STOP_A2_TARGET;
 
     const int W = 480, H = 360;
+    const float aspect = (float)W / (float)H;
+    const float horizontalFov = 2.0f * std::atan(std::tan(cam.fovy * 0.5f * CG_PI / 180.0f) * aspect)
+                              * 180.0f / CG_PI;
+    const Vec3 camForward = (cam.target - cam.eye).normalize();
+    const Vec3 bunnyCenter = hall::BUNNY_BASE + Vec3(0.0f, 0.75f, 0.0f);
+    const float bunnyForwardDepth = (bunnyCenter - cam.eye).dot(camForward);
+    log.line("");
+    log.line("  相机 eye = (%.3f, %.3f, %.3f)，target = (%.3f, %.3f, %.3f)。",
+             cam.eye.x, cam.eye.y, cam.eye.z, cam.target.x, cam.target.y, cam.target.z);
+    log.line("  分辨率 = %d×%d，垂直 FOV = %.1f°，水平 FOV = %.2f°，near/far = %.2f/%.1f。",
+             W, H, cam.fovy, horizontalFov, cam.nearZ, cam.farZ);
+    log.line("  镜面平面 x = %.2f；兔子底部 = (%.2f, %.2f, %.2f)，近似中心 = (%.2f, %.2f, %.2f)。",
+             hall::MIRROR_X, hall::BUNNY_BASE.x, hall::BUNNY_BASE.y, hall::BUNNY_BASE.z,
+             bunnyCenter.x, bunnyCenter.y, bunnyCenter.z);
+    log.line("  兔子中心相对相机前向深度 dot(B-eye,forward) = %.4f < 0，所以兔子在相机后方。",
+             bunnyForwardDepth);
+
     FrameBuffer imgB = raytraceImage(scB, rtB, cam, W, H, rtp);
     FrameBuffer imgA = raytraceImage(scA, rtA, cam, W, H, rtp);
 
@@ -450,21 +489,33 @@ inline void experiment3(const SceneAssets& assets, const SceneParams& params, Ex
     }
     else {
         const Ray ray = primaryRay(cam, W, H, bestX, bestY);
+        const Vec3 hitB = dbgB.mirrorPoint + dbgB.reflectDir * dbgB.hitT;
+        const Vec3 hitA = dbgA.mirrorPoint + dbgA.reflectDir * dbgA.hitT;
         log.line("  记录像素 (%d, %d)：", bestX, bestY);
-        log.line("    主射线方向 = (%.4f, %.4f, %.4f)", ray.d.x, ray.d.y, ray.d.z);
-        log.line("    镜面命中点 M = (%.4f, %.4f, %.4f)", dbgB.mirrorPoint.x, dbgB.mirrorPoint.y, dbgB.mirrorPoint.z);
-        log.line("    反射射线方向 R = (%.4f, %.4f, %.4f)", dbgB.reflectDir.x, dbgB.reflectDir.y, dbgB.reflectDir.z);
+        log.line("    主射线方向 D = (%.4f, %.4f, %.4f)", ray.d.x, ray.d.y, ray.d.z);
+        log.line("    镜面采样点 R = (%.4f, %.4f, %.4f)",
+                 dbgB.mirrorPoint.x, dbgB.mirrorPoint.y, dbgB.mirrorPoint.z);
+        log.line("    镜面法线 N = (%.4f, %.4f, %.4f)",
+                 dbgB.mirrorNormal.x, dbgB.mirrorNormal.y, dbgB.mirrorNormal.z);
+        log.line("    反射方向 D_ref = D-2(D·N)N = (%.4f, %.4f, %.4f)",
+                 dbgB.reflectDir.x, dbgB.reflectDir.y, dbgB.reflectDir.z);
+        log.line("    移开前后镜面采样点距离差 = %.7f，反射方向差 = %.7f（应为 0）",
+                 (dbgA.mirrorPoint - dbgB.mirrorPoint).length(),
+                 (dbgA.reflectDir - dbgB.reflectDir).length());
         log.line("");
         log.line("    [移开前] 反射命中物体 = %s，t = %.4f，线性 RGB = (%.4f, %.4f, %.4f)",
                  materialName(dbgB.hitMat), dbgB.hitT, dbgB.linearRGB.x, dbgB.linearRGB.y, dbgB.linearRGB.z);
+        log.line("             H_teapot = R+t·D_ref = (%.4f, %.4f, %.4f)", hitB.x, hitB.y, hitB.z);
         log.line("    [移开后] 反射命中物体 = %s，t = %.4f，线性 RGB = (%.4f, %.4f, %.4f)",
                  materialName(dbgA.hitMat), dbgA.hitT, dbgA.linearRGB.x, dbgA.linearRGB.y, dbgA.linearRGB.z);
+        log.line("             H_bunny = R+t·D_ref = (%.4f, %.4f, %.4f)", hitA.x, hitA.y, hitA.z);
         log.line("    RGB 变化量 = (%.4f, %.4f, %.4f)",
                  dbgA.linearRGB.x - dbgB.linearRGB.x,
                  dbgA.linearRGB.y - dbgB.linearRGB.y,
                  dbgA.linearRGB.z - dbgB.linearRGB.z);
-        log.line("    说明：兔子#1 位于相机视野之外（满足'镜面映出视野外物体'的要求），");
-        log.line("    它只通过'镜面 -> 兔子'这一次反射（一次间接光）进入画面。");
+        log.line("    说明：H_bunny 落在底部 (%.2f,0,%.2f) 的兔子网格上；兔子中心前向深度 %.4f < 0。",
+                 hall::BUNNY_BASE.x, hall::BUNNY_BASE.z, bunnyForwardDepth);
+        log.line("    兔子不被镜墙遮挡，而是位于相机后方；它通过 相机→镜面→兔子 的一次反射进入画面。");
         markScreenPoint(imgB, (float)bestX, (float)bestY, Vec3(1.0f, 0.85f, 0.2f));
         markScreenPoint(imgA, (float)bestX, (float)bestY, Vec3(0.2f, 1.0f, 0.4f));
     }
@@ -473,7 +524,7 @@ inline void experiment3(const SceneAssets& assets, const SceneParams& params, Ex
                  { "实验三 · 移开前：镜面反射打在茶壶#2 上（黄圈为记录像素）",
                    "CPU 光追，一次镜面反射间接光" });
     saveExpFrame(imgA, "output/exp3_reflect_after.ppm",
-                 { "实验三 · 移开后：同一反射射线打到视野外的兔子#1（绿圈）",
+                 { "实验三 · 移开后：同一反射射线打到相机后方的兔子#1（绿圈）",
                    "CPU 光追，一次镜面反射间接光" });
 
     log.line("");

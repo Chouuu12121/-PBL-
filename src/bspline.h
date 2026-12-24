@@ -124,8 +124,10 @@ struct BSplineSurface {
                 const P& b = grid[(size_t)(i + 1) * (samplesV + 1) + j];
                 const P& c = grid[(size_t)(i + 1) * (samplesV + 1) + j + 1];
                 const P& d = grid[(size_t)i * (samplesV + 1) + j + 1];
-                emit(a, b, c, u0, v0, u1, v0, u1, v1);
-                emit(a, c, d, u0, v0, u1, v1, u0, v1);
+                // 绕序必须与解析法线 normal01()（dS/du × dS/dv，统一朝上）一致，
+                // 否则背面剔除会把整个曲面当作背面全部丢掉，展台变成空壳
+                emit(a, c, b, u0, v0, u1, v1, u1, v0);
+                emit(a, d, c, u0, v0, u0, v1, u1, v1);
             }
     }
 

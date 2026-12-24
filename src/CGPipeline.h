@@ -16,8 +16,9 @@
 //      -> 片元测试与混合  perFragmentOperations()
 //      -> 帧缓冲          FrameBuffer
 //
-//  完整实现：顶点变换、4D 齐次裁剪、视口变换、光栅化（透视校正插值）、
-//  纹理采样（双线性）、Blinn-Phong 光照、深度消隐、Shadow Mapping 阴影。
+//  完整实现：顶点变换、4D 齐次裁剪（含可选世界空间裁剪面）、视口变换、
+//  光栅化（透视校正插值）、背面剔除、纹理采样（双线性）、Blinn-Phong 光照、
+//  深度消隐、Shadow Mapping 阴影（Flat/Gouraud/Phong 三种着色都参与阴影计算）。
 //
 //  ----------------------- 模块负责人标注 -----------------------
 //  §0 基础数学（Vec2/3/4、Mat4、lookAt、perspective、ortho、normalMatrix）
@@ -28,9 +29,9 @@
 //  §3 帧缓冲 FrameBuffer（颜色 + 深度 + write/inside/index）—— ② 徐思磊
 //  §4 管线核心（vertexShader、primitiveAssembly、clipPrimitives、
 //      perspectiveDivide、viewportTransform、rasterize、perFragmentOperations）
-//      —— ② 徐思磊【重点：4D 齐次裁剪 + 透视校正重心插值 + 屏幕线性深度】
+//      —— ② 徐思磊【重点：4D 齐次裁剪 + 透视校正重心插值 + 屏幕线性深度 + 背面剔除】
 //  §5 三种着色（shadeVertex 顶点光照、fragmentShader 的 Flat/Gouraud/Phong）
-//      —— ③ 陈煜坤【重点：三种着色的区别与 Blinn-Phong】
+//      —— ③ 陈煜坤【重点：三种着色的区别与 Blinn-Phong，三种都算阴影】
 //  §6 阴影 shadowFactor（光源深度图采样 + 偏移 + PCF 3x3）—— ④ 金毅洋
 //  自测方法（任务书要求）：删除任一"重点"函数后，能不借助资料把它重写出来。
 // ===========================================================================
@@ -378,6 +379,13 @@ struct Uniforms {
     float shadowBias   = 0.004f;             // 深度偏移，抑制阴影痤疮
     float normalBias   = 0.02f;              // 法线偏移（世界单位）
 
+    // —— 可选的世界空间裁剪面（镜面反射 pass 用）——
+    //   保留满足 dot(clipNormal, worldPos) - clipD >= 0 的半空间，另一半裁掉，
+    //   用于避免把镜面背后的几何（右墙等）渲染进反射图像
+    bool  useClip = false;
+    Vec3  clipNormal{ 1.0f, 0.0f, 0.0f };
+    float clipD = 0.0f;
+
     Mat4 mvp() const { return projection * view * model; }   // 对应 gl_Position = P*V*M*pos
 };
 
@@ -488,9 +496,9 @@ public:
             }
         }
 
-        // ---- 阶段 3：裁剪（4D 齐次裁剪空间）----
+        // ---- 阶段 3：裁剪（4D 齐次裁剪空间 + 可选世界空间裁剪面）----
         std::vector<Primitive> clipped;
-        clipPrimitives(prims, clipped);
+        clipPrimitives(prims, clipped, uniforms);
 
         // ---- 阶段 4、5：透视除法 + 视口变换 ----
         for (Primitive& p : clipped)
@@ -536,7 +544,9 @@ private:
     }
 
     // 顶点光照（Gouraud 用）：环境光 + 点光源漫反射 + Blinn-Phong 高光
-    // 顶点阶段不查阴影图（阴影按片元计算，Gouraud 模式只演示插值差异）
+    // 阴影同样在顶点阶段判定（任务书要求三种着色都要有阴影计算）：
+    // 遮蔽因子按该顶点的世界坐标查光源深度图，与光照片元色一起被插值到片元，
+    // 这正是 Gouraud 的语义——顶点求值、片元只插值。
     Vec3 shadeVertex(const Varying& v, const Uniforms& u) {
         const Vec3 albedo = u.texture ? u.texture->sample(v.uv) : v.color;
         const Vec3 N = v.normal.normalize();
@@ -551,7 +561,13 @@ private:
             const float atten = light.intensity / (1.0f + 0.04f * dist * dist);
             const Vec3 H = (L + V).normalize();
             const float spec = std::pow(std::max(0.0f, N.dot(H)), u.shininess);
-            result = result + (albedo * ndl + light.color * (0.35f * spec)) * light.color * atten;
+
+            float shadow = 1.0f;
+            if (u.enableShadow && u.shadowMap)
+                shadow = shadowFactor(v, N, ndl, u);
+
+            result = result + (albedo * ndl + light.color * (0.35f * spec))
+                                  * light.color * (atten * shadow);
         }
         return result;
     }
@@ -629,13 +645,34 @@ private:
     //   输入：图元（裁剪空间 clipPos）；输出：完全位于视锥内的多边形（三角形扇）
     //   关键：clipDistance() 的 6 平面判定（近面 z+w>=0、远面 w-z>=0、四侧面
     //   w±x、w±y）、逐边求交 t = dA/(dA-dB)、lerpVarying 在齐次空间线性插值属性
-    void clipPrimitives(const std::vector<Primitive>& in, std::vector<Primitive>& out) {
+    //   补充（镜面反射 pass）：u.useClip 打开时，再用一个世界空间平面
+    //   dot(clipNormal, worldPos) - clipD >= 0 裁掉半个空间，剔除镜面背后的几何
+    void clipPrimitives(const std::vector<Primitive>& in, std::vector<Primitive>& out,
+                        const Uniforms& u) {
         out.clear();
         for (const Primitive& prim : in) {
             if (prim.type != PrimitiveType::TRIANGLES || prim.count != 3) {
                 out.push_back(prim);       // 点/线：本次场景未使用，直接透传
                 continue;
             }
+
+            // 【性能优化，不要求重写】快速路径：先判定三角形与视锥（及可选世界平面）的关系。
+            // 完全在内 -> 原样输出；完全在外 -> 直接丢弃。
+            // 绝大多数三角形属于这两种情况，跳过后面按三角形分配的多边形缓冲，
+            // 这是把 179k 三角形的 6 平面裁剪开销压下来的关键。
+            int outsideMask = 0;                 // 6 个视锥平面的区域码
+            for (int k = 0; k < 3; ++k)
+                for (int plane = 0; plane < 6; ++plane)
+                    if (clipDistance(prim.v[k].clipPos, plane) < 0.0f) outsideMask |= (1 << plane);
+            bool worldAllIn = true, worldAllOut = true;
+            for (int k = 0; k < 3; ++k) {
+                const float d = u.useClip
+                    ? u.clipNormal.dot(prim.v[k].worldPos) - u.clipD
+                    : 1.0f;
+                if (d >= 0.0f) worldAllOut = false; else worldAllIn = false;
+            }
+            if (outsideMask == 0 && worldAllIn) { out.push_back(prim); continue; }
+            if (worldAllOut) continue;
 
             std::vector<Varying> poly = { prim.v[0], prim.v[1], prim.v[2] };
             for (int plane = 0; plane < 6 && !poly.empty(); ++plane) {
@@ -648,6 +685,25 @@ private:
                     const bool inA = dA >= 0.0f, inB = dB >= 0.0f;
                     if (inA) dst.push_back(A);
                     if (inA != inB) {                      // 边跨越裁剪面：补交点
+                        const float t = dA / (dA - dB);
+                        dst.push_back(lerpVarying(A, B, t));
+                    }
+                }
+                poly.swap(dst);
+            }
+
+            // 世界空间裁剪面：与上面同一套 Sutherland-Hodgman 流程，
+            // 只是距离函数换成平面方程（worldPos 在 4D 齐次空间里同样是线性的）
+            if (u.useClip && !poly.empty()) {
+                std::vector<Varying> dst;
+                for (size_t i = 0; i < poly.size(); ++i) {
+                    const Varying& A = poly[i];
+                    const Varying& B = poly[(i + 1) % poly.size()];
+                    const float dA = u.clipNormal.dot(A.worldPos) - u.clipD;
+                    const float dB = u.clipNormal.dot(B.worldPos) - u.clipD;
+                    const bool inA = dA >= 0.0f, inB = dB >= 0.0f;
+                    if (inA) dst.push_back(A);
+                    if (inA != inB) {
                         const float t = dA / (dA - dB);
                         dst.push_back(lerpVarying(A, B, t));
                     }
@@ -726,6 +782,10 @@ private:
 
         const float area = cross2(b.screen - a.screen, c.screen - a.screen);
         if (std::fabs(area) < 1e-6f) return;        // 退化三角形
+        // 背面剔除：视口变换把 ndc 的 y 轴翻成屏幕向下为正，
+        // 因此"逆时针 = 正面"的三角形在屏幕坐标系里的有符号面积为负，
+        // area >= 0 即背面（镜像反射 pass 的相机左右手系翻转，必须关闭剔除）
+        if (m_state.cullBackFace && area >= 0.0f) return;
         const float invArea = 1.0f / area;
 
         for (int y = y0; y <= y1; ++y) {
@@ -819,7 +879,7 @@ private:
     // 【负责人 ③ 陈煜坤】阶段 7：片元着色器（重点可考查）
     //    输入：插值后的 Varying（uv/normal/worldPos/litColor）+ Uniforms
     //    输出：Fragment{color, depth}
-    //    Flat = 整个三角形共用面法向；Gouraud = 顶点光照插值（不查阴影）；
+    //    Flat = 整个三角形共用面法向；Gouraud = 顶点光照插值（阴影在顶点阶段算）；
     //    Phong = 逐片元 Blinn-Phong（半程向量 H = normalize(L+V)）+ 阴影。
     //    反照率 = 纹理色（无纹理则顶点色）；环境光不乘阴影（阴影只遮挡直接光）。
     // -----------------------------------------------------------------------
